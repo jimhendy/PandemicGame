@@ -76,8 +76,9 @@ function clientIp(req) {
 // Paths only vulnerability scanners ask for.
 const PROBE_RE = /\.(env|git|aws|ssh|htaccess)\b|wp-(admin|login|content|includes)|xmlrpc|\.php\b|phpmyadmin|cgi-bin|\/actuator|\/boaform|\/HNAP1|\.\.\/|etc\/passwd/i;
 
-// One `SECURITY {json}` line on stderr. ~/Projects/security-log.sh collects them.
-function securityEvent(event, req, extra = {}) {
+// One `PREFIX {json}` line on stderr: SECURITY for wrong passwords and probes
+// (~/Projects/security-log.sh), STATS for page views and logins (~/Projects/site-stats.py).
+function logEvent(prefix, event, req, extra = {}) {
     const record = {
         event,
         ip: clientIp(req),
@@ -87,7 +88,17 @@ function securityEvent(event, req, extra = {}) {
         ua: req.headers['user-agent'] || '',
         ...extra,
     };
-    process.stderr.write('SECURITY ' + JSON.stringify(record) + '\n');
+    process.stderr.write(prefix + ' ' + JSON.stringify(record) + '\n');
+}
+
+const securityEvent = (event, req, extra) => logEvent('SECURITY', event, req, extra);
+const statsEvent = (event, req, extra) => logEvent('STATS', event, req, extra);
+
+// A browser opening a page, not fetching an asset or talking to the game socket.
+function isPageView(req) {
+    if (req.method !== 'GET' || req.path === '/healthz' || PROBE_RE.test(req.path)) return false;
+    const dest = req.headers['sec-fetch-dest'];
+    return dest ? dest === 'document' : (req.headers.accept || '').includes('text/html');
 }
 
 function login(req, res) {
@@ -106,6 +117,7 @@ function login(req, res) {
         return loginPage(res, next, "That's not it.", 401);
     }
     failures.delete(ip);
+    statsEvent('login_ok', req, { login: 'site' });
     // Secure is fine locally too: browsers accept Secure cookies on http://localhost.
     res.cookie(COOKIE, token, { maxAge: MAX_AGE_MS, httpOnly: true, sameSite: 'lax', secure: true });
     res.redirect(safeNext(next));
@@ -120,6 +132,10 @@ function playerId(req) {
 function protect(app) {
     app.use((req, res, next) => {
         if (PROBE_RE.test(req.path)) securityEvent('probe', req);
+        if (isPageView(req)) {
+            const path = req.path; // routers may rewrite req.url before the response finishes
+            res.on('finish', () => statsEvent('visit', req, { path, status: res.statusCode, auth: isAuthorised(req) }));
+        }
         next();
     });
     app.get('/login', (req, res) => {
